@@ -39,6 +39,8 @@ class SharedRing {
   void set_counters(uint64_t copy_races, uint64_t invalid_metadata, uint64_t dark_skipped);
 
  private:
+  void cleanup() noexcept;
+
   int fd_ = -1, readonly_fd_ = -1;
   uint64_t size_ = 0;
   fca_shm_header* header_ = nullptr;

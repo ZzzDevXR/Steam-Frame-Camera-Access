@@ -60,9 +60,9 @@ void ControlClient::disconnect() {
 bool ControlClient::poll(DaemonState& state, std::vector<std::pair<std::string, std::string>>& requests) {
   if (fd_ < 0) return false;
   bool any = false;
-  std::vector<char> buffer(256 * 1024);
+  if (buffer_.empty()) buffer_.resize(256 * 1024);
   for (;;) {
-    const ssize_t received = recv(fd_, buffer.data(), buffer.size(), MSG_DONTWAIT);
+    const ssize_t received = recv(fd_, buffer_.data(), buffer_.size(), MSG_DONTWAIT);
     if (received == 0 || (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
       disconnect();
       state.connected = false;
@@ -70,7 +70,7 @@ bool ControlClient::poll(DaemonState& state, std::vector<std::pair<std::string, 
     }
     if (received < 0) break;
     any = true;
-    const std::string message(buffer.data(), size_t(received));
+    const std::string message(buffer_.data(), size_t(received));
     if (message.compare(0, 5, "list\n") == 0) {
       state.apps.clear();
       std::istringstream lines(message.substr(5));

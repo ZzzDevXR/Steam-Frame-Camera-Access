@@ -20,7 +20,7 @@ class ControlServer {
 
  private:
   bool is_trusted_prompt(int fd) const;
-  void send_list(int fd, const Access& access, const std::string& state, const std::string& status) const;
+  bool send_list(int fd, const Access& access, const std::string& state, const std::string& status) const;
 
   int listen_fd_ = -1;
   std::vector<uid_t> users_;

@@ -20,7 +20,17 @@ std::string read_link(const std::string& path) {
   return length > 0 ? std::string(buffer, size_t(length)) : std::string();
 }
 
-void send_text(int fd, const std::string& text) { send(fd, text.data(), text.size(), MSG_NOSIGNAL | MSG_DONTWAIT); }
+bool send_text(int fd, const std::string& text) {
+  const ssize_t sent = send(fd, text.data(), text.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+  if (sent == ssize_t(text.size())) return true;
+  if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    log("permission prompt socket busy; message dropped (%zu bytes)", text.size());
+    return true;
+  }
+  log("permission prompt send failed (%s); dropping connection",
+      sent < 0 ? std::strerror(errno) : "short write");
+  return false;
+}
 
 }  // namespace
 
@@ -71,13 +81,13 @@ bool ControlServer::is_trusted_prompt(int fd) const {
   return true;
 }
 
-void ControlServer::send_list(int fd, const Access& access, const std::string& state, const std::string& status) const {
+bool ControlServer::send_list(int fd, const Access& access, const std::string& state, const std::string& status) const {
   std::string text = "list\n";
   for (const Access::App& app : access.apps())
     text += std::string(decision_name(app.decision)) + '\t' + app.key + '\t' + app.label + '\t' +
             std::to_string(app.connections) + '\n';
   text += "state\t" + state + '\t' + status + '\n';
-  send_text(fd, text);
+  return send_text(fd, text);
 }
 
 void ControlServer::poll(Access& access, const std::string& state, const std::string& status, int64_t now_ns) {
@@ -121,9 +131,15 @@ void ControlServer::poll(Access& access, const std::string& state, const std::st
   const bool changed = access.take_changed() || state != last_state_ || status != last_status_;
   last_state_ = state;
   last_status_ = status;
-  for (int fd : prompts_) {
-    for (const AppIdentity& app : requests) send_text(fd, "request\t" + app.key + '\t' + app.label);
-    if (changed) send_list(fd, access, state, status);
+  for (size_t i = prompts_.size(); i-- > 0;) {
+    const int fd = prompts_[i];
+    bool ok = true;
+    for (const AppIdentity& app : requests) ok = ok && send_text(fd, "request\t" + app.key + '\t' + app.label);
+    if (ok && changed) ok = send_list(fd, access, state, status);
+    if (!ok) {
+      close(fd);
+      prompts_.erase(prompts_.begin() + std::ptrdiff_t(i));
+    }
   }
   if (!requests.empty() && prompts_.empty())
     log("no permission prompt is running (frame-camera-access-prompt); the app waits until one answers, or until "

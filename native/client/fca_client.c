@@ -293,7 +293,8 @@ static int is_connected(fca_client* client) {
       client->disconnected = 1;
     else if (poll_fd.revents & POLLIN) {
       char buffer[64];
-      if (recv(client->sock, buffer, sizeof buffer, MSG_DONTWAIT) == 0) client->disconnected = 1;
+      const ssize_t n = recv(client->sock, buffer, sizeof buffer, MSG_DONTWAIT);
+      if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) client->disconnected = 1;
     }
   }
   if (LOAD_ACQUIRE(&client->header->state) == FCA_STATE_STOPPED) client->disconnected = 1;
@@ -330,13 +331,22 @@ int32_t fca_get_status(fca_client* client, fca_status* out_status) {
   out_status->copy_races = LOAD_RELAXED(&header->copy_races);
   out_status->invalid_metadata = LOAD_RELAXED(&header->invalid_metadata);
   out_status->dark_skipped = LOAD_RELAXED(&header->dark_skipped);
+  int copied = 0;
   for (int attempt = 0; attempt < READ_ATTEMPTS; ++attempt) {
     const uint64_t sequence_before = LOAD_ACQUIRE(&header->status_seq);
     if (sequence_before & 1) continue;
     memcpy(out_status->source, header->source, sizeof out_status->source);
     memcpy(out_status->status, header->status, sizeof out_status->status);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (LOAD_RELAXED(&header->status_seq) == sequence_before) break;
+    if (LOAD_RELAXED(&header->status_seq) == sequence_before) {
+      copied = 1;
+      break;
+    }
+  }
+  if (!copied) {
+    memset(out_status->source, 0, sizeof out_status->source);
+    memset(out_status->status, 0, sizeof out_status->status);
+    return FCA_ERR_TORN;
   }
   out_status->source[sizeof out_status->source - 1] = '\0';
   out_status->status[sizeof out_status->status - 1] = '\0';

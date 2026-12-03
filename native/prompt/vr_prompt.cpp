@@ -245,7 +245,8 @@ void VrPrompt::follow(double dt) {
   position_[1] = position.y;
   position_[2] = position.z;
   const V3 z = normalized(head - position);
-  const V3 x = normalized(cross(V3{0, 1, 0}, z));
+  const V3 up = std::fabs(z.y) > 0.99 ? V3{0, 0, -1} : V3{0, 1, 0};
+  const V3 x = normalized(cross(up, z));
   const V3 y = cross(z, x);
   vr::HmdMatrix34_t m{};
   const V3 axes[4] = {x, y, z, position};

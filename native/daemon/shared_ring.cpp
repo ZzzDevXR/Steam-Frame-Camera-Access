@@ -44,17 +44,22 @@ SharedRing::SharedRing(const std::vector<CameraLayout>& cameras, uint32_t slots,
 
   fd_ = memfd_create("frame-camera-access", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   if (fd_ < 0) throw system_error("memfd_create");
-  if (ftruncate(fd_, off_t(size_)) != 0) throw system_error("ftruncate");
-  if (fcntl(fd_, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) throw system_error("F_ADD_SEALS");
-  void* mapping = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
-  if (mapping == MAP_FAILED) throw system_error("mmap ring");
-  header_ = static_cast<fca_shm_header*>(mapping);
-  const std::string own_fd_path = "/proc/self/fd/" + std::to_string(fd_);
-  readonly_fd_ = open(own_fd_path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (readonly_fd_ < 0) throw system_error("reopen ring read-only");
-  if (fcntl(fd_, F_ADD_SEALS, F_SEAL_FUTURE_WRITE | F_SEAL_SEAL) != 0)
-    throw system_error("F_ADD_SEALS F_SEAL_FUTURE_WRITE (needs Linux 5.1)");
-  if (fchmod(fd_, 0444) != 0) log("ring: cannot make the memory file read-only (%s)", std::strerror(errno));
+  try {
+    if (ftruncate(fd_, off_t(size_)) != 0) throw system_error("ftruncate");
+    if (fcntl(fd_, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) throw system_error("F_ADD_SEALS");
+    void* mapping = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (mapping == MAP_FAILED) throw system_error("mmap ring");
+    header_ = static_cast<fca_shm_header*>(mapping);
+    const std::string own_fd_path = "/proc/self/fd/" + std::to_string(fd_);
+    readonly_fd_ = open(own_fd_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (readonly_fd_ < 0) throw system_error("reopen ring read-only");
+    if (fcntl(fd_, F_ADD_SEALS, F_SEAL_FUTURE_WRITE | F_SEAL_SEAL) != 0)
+      throw system_error("F_ADD_SEALS F_SEAL_FUTURE_WRITE (needs Linux 5.1)");
+    if (fchmod(fd_, 0444) != 0) log("ring: cannot make the memory file read-only (%s)", std::strerror(errno));
+  } catch (...) {
+    cleanup();
+    throw;
+  }
 
   fca_shm_header& header = *header_;
   header.magic = FCA_SHM_MAGIC;
@@ -85,11 +90,16 @@ SharedRing::SharedRing(const std::vector<CameraLayout>& cameras, uint32_t slots,
   }
 }
 
-SharedRing::~SharedRing() {
+void SharedRing::cleanup() noexcept {
   if (header_) munmap(header_, size_);
   if (readonly_fd_ >= 0) close(readonly_fd_);
   if (fd_ >= 0) close(fd_);
+  header_ = nullptr;
+  readonly_fd_ = -1;
+  fd_ = -1;
 }
+
+SharedRing::~SharedRing() { cleanup(); }
 
 uint64_t SharedRing::begin() {
   if (writing_) abort();
@@ -97,7 +107,7 @@ uint64_t SharedRing::begin() {
   pending_index_ = uint32_t(pending_set_ % header_->slot_count);
   fca_shm_slot& pending_slot = header_->slots[pending_index_];
   __atomic_store_n(&pending_slot.seq, pending_slot.seq + 1, __ATOMIC_RELAXED);
-  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_ACQ_REL);
   pending_slot.set_index = 0;
   writing_ = true;
   return pending_set_;
@@ -134,11 +144,15 @@ void SharedRing::abort() {
 void SharedRing::set_state(uint32_t state, const std::string& status) {
   fca_shm_header& header = *header_;
   __atomic_store_n(&header.status_seq, header.status_seq + 1, __ATOMIC_RELAXED);
-  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_ACQ_REL);
   std::memset(header.status, 0, sizeof header.status);
   std::memcpy(header.status, status.data(), std::min(status.size(), sizeof header.status - 1));
   store_release(&header.status_seq, header.status_seq + 1);
   store_release(&header.state, state);
+  if (state == FCA_STATE_STOPPED) {
+    __atomic_fetch_add(&header.frame_counter, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &header.frame_counter, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+  }
 }
 
 uint32_t SharedRing::state() const { return __atomic_load_n(&header_->state, __ATOMIC_ACQUIRE); }

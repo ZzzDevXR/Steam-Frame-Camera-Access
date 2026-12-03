@@ -45,6 +45,7 @@ class FrameDmaSource : public FrameSource {
     int camera = 0;
     uint32_t index = 0;
     int remote_fd[2] = {-1, -1};
+    int local_fd[2] = {-1, -1};
     uint32_t length[2] = {0, 0};
     const uint8_t* map[2] = {nullptr, nullptr};
   };
@@ -70,6 +71,7 @@ class FrameDmaSource : public FrameSource {
   int pidfd_ = -1;
   bool open_ = false;
   int64_t last_sof_ = 0, last_check_ns_ = 0;
+  int64_t last_publish_eof_ns_ = 0, last_interval_ns_ = 0;
   SourceCounters counters_;
 };
 

@@ -156,10 +156,19 @@ std::vector<fca::UidRange> allowed_ranges(const Options& options) {
       if (second_colon == std::string::npos) continue;
       const std::string owner = line.substr(0, first_colon);
       if (owner != uid_text && (name.empty() || owner != name)) continue;
-      char* end = nullptr;
-      const unsigned long first = std::strtoul(line.c_str() + first_colon + 1, &end, 10);
-      const unsigned long count = std::strtoul(line.c_str() + second_colon + 1, &end, 10);
-      if (count == 0 || first == 0 || first + count - 1 > 4294967294UL) continue;
+      char* first_end = nullptr;
+      char* count_end = nullptr;
+      const char* first_text = line.c_str() + first_colon + 1;
+      const char* count_text = line.c_str() + second_colon + 1;
+      errno = 0;
+      const unsigned long first = std::strtoul(first_text, &first_end, 10);
+      const bool first_ok = errno == 0 && first_end != first_text && *first_end == ':';
+      errno = 0;
+      const unsigned long count = std::strtoul(count_text, &count_end, 10);
+      const bool count_ok = errno == 0 && count_end != count_text && (*count_end == '\0' || *count_end == '\r');
+      if (!first_ok || !count_ok || count == 0 || first == 0 || count > 4294967294UL ||
+          first > 4294967294UL - (count - 1))
+        continue;
       ranges.push_back({uid_t(first), uid_t(first + count - 1)});
       fca::log("allowing container uids %lu-%lu of uid %u (/etc/subuid)", first, first + count - 1, unsigned(uid));
     }
@@ -277,7 +286,8 @@ int main(int argc, char** argv) {
         continue;
       }
       try {
-        if (source->next(*ring, 2)) {
+        const int wait_ms = ring->state() == FCA_STATE_STREAMING ? 12 : 25;
+        if (source->next(*ring, wait_ms)) {
           ++sets;
           last_frame = fca::now_raw_ns();
           if (ring->state() != FCA_STATE_STREAMING) set_state(FCA_STATE_STREAMING, "streaming");

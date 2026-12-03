@@ -2,6 +2,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -163,31 +164,78 @@ bool for_each_line(const std::string& path, LineHandler handle_line) {
   return true;
 }
 
+class DmaBufReadSync {
+ public:
+  explicit DmaBufReadSync(int fd) : fd_(fd) { sync(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ); }
+  ~DmaBufReadSync() { sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ); }
+  DmaBufReadSync(const DmaBufReadSync&) = delete;
+  DmaBufReadSync& operator=(const DmaBufReadSync&) = delete;
+
+ private:
+  void sync(uint64_t flags) const {
+    if (fd_ < 0) return;
+    dma_buf_sync request{flags};
+    while (ioctl(fd_, DMA_BUF_IOCTL_SYNC, &request) != 0 && errno == EINTR) {}
+  }
+  int fd_;
+};
+
 std::map<int, Binding> runtime_bindings(const std::string& log_path, double producer_start_epoch) {
   static const std::regex line_re(
       R"(^(.*?) INFO: TrackingCameraInit: index: (\d+)\. video device: (/dev/video\d+)\. v4l subdevice: (/dev/v4l-subdev\d+))");
-  std::map<int, Binding> runtime;
-  const bool log_read = for_each_line(log_path, [&](std::string line) {
-    if (line.find("TrackingCameraInit: index:") == std::string::npos) return;
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    std::smatch match;
-    double stamp = 0;
-    if (!std::regex_search(line, match, line_re) || !parse_log_time(match[1].str(), stamp)) {
-      runtime.clear();
-      return;
-    }
-    if (stamp < producer_start_epoch - 1) return;
-    const int index = std::stoi(match[2].str());
-    if (index == 0) runtime.clear();
-    if (index != int(runtime.size())) {
-      runtime.clear();
-      return;
-    }
-    runtime[index] = {match[3].str(), match[4].str()};
-  });
+  auto scan_log = [&](const std::string& path, std::map<int, Binding>& since_start, std::map<int, Binding>& latest_any,
+                      std::map<int, Binding>& cur_since, std::map<int, Binding>& cur_any) {
+    return for_each_line(path, [&](std::string line) {
+      if (line.find("TrackingCameraInit: index:") == std::string::npos) return;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      std::smatch match;
+      double stamp = 0;
+      if (!std::regex_search(line, match, line_re) || !parse_log_time(match[1].str(), stamp)) {
+        cur_since.clear();
+        cur_any.clear();
+        return;
+      }
+      const int index = std::stoi(match[2].str());
+      const Binding entry{match[3].str(), match[4].str()};
+      if (index == 0) cur_any.clear();
+      if (index == int(cur_any.size())) {
+        cur_any[index] = entry;
+        if (cur_any.size() == 4) latest_any = cur_any;
+      } else {
+        cur_any.clear();
+      }
+      // Allow a 1-hour margin for DST fall-back ambiguity in local wall-clock timestamps.
+      if (stamp < producer_start_epoch - 3660.0) return;
+      if (index == 0) cur_since.clear();
+      if (index == int(cur_since.size())) {
+        cur_since[index] = entry;
+        if (cur_since.size() == 4) since_start = cur_since;
+      } else {
+        cur_since.clear();
+      }
+    });
+  };
+  std::map<int, Binding> since_start, latest_any, cur_since, cur_any;
+  const bool log_read = scan_log(log_path, since_start, latest_any, cur_since, cur_any);
   if (!log_read) throw std::runtime_error("cannot read the XRService log '" + log_path + "' (see --xrservice-log)");
-  if (runtime.size() != 4)
+  if (since_start.size() != 4 && latest_any.size() != 4) {
+    const size_t dot = log_path.rfind('.');
+    const std::string previous =
+        dot == std::string::npos ? log_path + ".previous" : log_path.substr(0, dot) + ".previous" + log_path.substr(dot);
+    cur_since.clear();
+    cur_any.clear();
+    scan_log(previous, since_start, latest_any, cur_since, cur_any);
+  }
+  std::map<int, Binding> runtime;
+  if (since_start.size() == 4) {
+    runtime = std::move(since_start);
+  } else if (latest_any.size() == 4) {
+    log("TrackingCameraInit timestamps predate XRService start (NTP/DST clock jump?); using latest block and verifying "
+        "sensors");
+    runtime = std::move(latest_any);
+  } else {
     throw std::runtime_error("no complete TrackingCameraInit block from the running XRService in its log");
+  }
   for (int i = 0; i < 4; ++i)
     for (int j = i + 1; j < 4; ++j)
       if (runtime[i].video == runtime[j].video || runtime[i].subdev == runtime[j].subdev)
@@ -373,6 +421,7 @@ void FrameDmaSource::map_buffers() {
         mappings_[buffer.remote_fd[plane]].size = size;
         existing = mappings_.find(buffer.remote_fd[plane]);
       }
+      buffer.local_fd[plane] = existing->second.fd;
       buffer.map[plane] = static_cast<const uint8_t*>(existing->second.addr);
     }
   }
@@ -391,6 +440,8 @@ void FrameDmaSource::open() {
   }
   open_ = true;
   last_sof_ = 0;
+  last_publish_eof_ns_ = 0;
+  last_interval_ns_ = 0;
   last_check_ns_ = now_raw_ns();
   log("cameras opened: XRService pid %d, %s %s %s %s, %zu buffers", int(producer_.pid), nodes_[0].video.c_str(),
       nodes_[1].video.c_str(), nodes_[2].video.c_str(), nodes_[3].video.c_str(), buffers_.size());
@@ -421,7 +472,23 @@ bool FrameDmaSource::next(SharedRing& ring, int wait_ms) {
   if (!open_) throw std::runtime_error("camera source is not open");
   revalidate();
   if (try_publish(ring)) return true;
-  sleep_ns(int64_t(std::clamp(wait_ms, 0, 2)) * 1'000'000);
+  const int64_t max_sleep_ns = int64_t(std::clamp(wait_ms, 0, 50)) * 1'000'000;
+  if (max_sleep_ns <= 0) return false;
+  int64_t sleep_target_ns = std::min<int64_t>(10'000'000, max_sleep_ns);
+  if (last_publish_eof_ns_ > 0) {
+    const int64_t now = now_raw_ns();
+    const int64_t since_eof = now - last_publish_eof_ns_;
+    if (since_eof >= 0 && since_eof < 500'000'000) {
+      const int64_t period = last_interval_ns_ > 0 ? last_interval_ns_ : (options_.bright_only ? 30'000'000 : 15'000'000);
+      const int64_t settle_ns = options_.settle_ms > 0 ? int64_t(options_.settle_ms * 1e6) : 0;
+      const int64_t until_next = (last_publish_eof_ns_ + period + settle_ns) - now;
+      sleep_target_ns = until_next > 3'000'000 ? std::min(until_next - 2'000'000, max_sleep_ns)
+                                               : std::min<int64_t>(2'000'000, max_sleep_ns);
+    } else {
+      sleep_target_ns = max_sleep_ns;
+    }
+  }
+  sleep_ns(sleep_target_ns);
   return false;
 }
 
@@ -435,7 +502,10 @@ bool FrameDmaSource::try_publish(SharedRing& ring) {
   std::array<std::vector<Frame>, 4> frames_by_camera;
   for (const Buffer& buffer : buffers_) {
     Frame frame;
-    std::memcpy(frame.metadata.data(), buffer.map[1], kMetaPrefix);
+    {
+      DmaBufReadSync sync(buffer.local_fd[1]);
+      std::memcpy(frame.metadata.data(), buffer.map[1], kMetaPrefix);
+    }
     frame.sof = int64_t(read_u64(frame.metadata.data(), kSofOffset));
     frame.eof = int64_t(read_u64(frame.metadata.data(), kSofOffset + 8));
     frame.buffer = &buffer;
@@ -480,8 +550,18 @@ bool FrameDmaSource::try_publish(SharedRing& ring) {
   const Buffer& right_buffer = *best[0]->buffer;
   const uint32_t right_width = kRoles[0].width, right_height = kRoles[0].height;
   uint64_t sum = 0, samples = 0;
-  for (uint64_t pixel = 0; pixel < uint64_t(right_width) * right_height; pixel += 4099, ++samples)
-    sum += right_buffer.map[0][(pixel / right_width) * nodes_[0].stride + pixel % right_width];
+  {
+    DmaBufReadSync sync(right_buffer.local_fd[0]);
+    for (uint64_t pixel = 0; pixel < uint64_t(right_width) * right_height; pixel += 4099, ++samples)
+      sum += right_buffer.map[0][(pixel / right_width) * nodes_[0].stride + pixel % right_width];
+  }
+  {
+    DmaBufReadSync sync(right_buffer.local_fd[1]);
+    if (std::memcmp(right_buffer.map[1], best[0]->metadata.data(), kMetaPrefix) != 0) {
+      ++counters_.copy_races;
+      return false;
+    }
+  }
   const float mean = float(double(sum) / double(samples));
   const bool dark = mean < options_.min_mean;
   if (dark && options_.bright_only) {
@@ -497,18 +577,25 @@ bool FrameDmaSource::try_publish(SharedRing& ring) {
     const Frame& frame = *best[camera];
     const Buffer& buffer = *frame.buffer;
     const uint32_t width = kRoles[camera].width, height = kRoles[camera].height, stride = nodes_[camera].stride;
-    std::memcpy(metadata_before, buffer.map[1], kMetaBytes);
+    {
+      DmaBufReadSync sync(buffer.local_fd[1]);
+      std::memcpy(metadata_before, buffer.map[1], kMetaBytes);
+    }
     bool raced = std::memcmp(metadata_before, frame.metadata.data(), kMetaPrefix) != 0;
     uint8_t* destination = ring.image(size_t(camera));
     if (!raced) {
-      if (stride == width)
-        std::memcpy(destination, buffer.map[0], size_t(width) * height);
-      else
-        for (uint32_t row = 0; row < height; ++row)
-          std::memcpy(destination + size_t(row) * width, buffer.map[0] + size_t(row) * stride, width);
-      for (uint32_t row = 0; row < height && !raced; ++row)
-        raced = std::memcmp(destination + size_t(row) * width, buffer.map[0] + size_t(row) * stride, width) != 0;
-      raced = raced || std::memcmp(metadata_before, buffer.map[1], kMetaBytes) != 0;
+      {
+        DmaBufReadSync sync(buffer.local_fd[0]);
+        if (stride == width)
+          std::memcpy(destination, buffer.map[0], size_t(width) * height);
+        else
+          for (uint32_t row = 0; row < height; ++row)
+            std::memcpy(destination + size_t(row) * width, buffer.map[0] + size_t(row) * stride, width);
+      }
+      {
+        DmaBufReadSync sync(buffer.local_fd[1]);
+        raced = std::memcmp(metadata_before, buffer.map[1], kMetaBytes) != 0;
+      }
     }
     if (raced) {
       ++counters_.copy_races;
@@ -526,16 +613,26 @@ bool FrameDmaSource::try_publish(SharedRing& ring) {
     slot.sof_ns[camera] = frame.sof;
     slot.eof_ns[camera] = frame.eof;
   }
-  for (const Frame* frame : best)
+  for (const Frame* frame : best) {
+    DmaBufReadSync sync(frame->buffer->local_fd[1]);
     if (std::memcmp(frame->buffer->map[1], frame->metadata.data(), kMetaPrefix) != 0) {
       ++counters_.copy_races;
       ring.abort();
       return false;
     }
+  }
   slot.copy_end_ns = now_raw_ns();
   slot.mean_gray = mean;
   slot.flags = dark ? FCA_FRAME_FLAG_DARK : 0;
   ring.publish();
+  int64_t latest_eof = best[0]->eof;
+  for (int camera = 1; camera < 4; ++camera) latest_eof = std::max(latest_eof, best[camera]->eof);
+  if (last_publish_eof_ns_ > 0) {
+    const int64_t dt = latest_eof - last_publish_eof_ns_;
+    if (dt >= 10'000'000 && dt <= 45'000'000)
+      last_interval_ns_ = last_interval_ns_ > 0 ? (last_interval_ns_ * 3 + dt) / 4 : dt;
+  }
+  last_publish_eof_ns_ = latest_eof;
   last_sof_ = best[0]->sof;
   return true;
 }

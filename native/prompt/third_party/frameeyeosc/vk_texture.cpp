@@ -253,14 +253,20 @@ bool OverlayTexture::create(VulkanContext& context, int width, int height, std::
         alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc.allocationSize = req.size;
         alloc.memoryTypeIndex = context.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        result = vkAllocateMemory(device, &alloc, nullptr, &imageMemory_[i]);
+        result = alloc.memoryTypeIndex == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT
+                                                     : vkAllocateMemory(device, &alloc, nullptr, &imageMemory_[i]);
         if (result != VK_SUCCESS) {
             error = vkError("vkAllocateMemory(image)", result);
             imageMemory_[i] = VK_NULL_HANDLE;
             destroy();
             return false;
         }
-        vkBindImageMemory(device, images_[i], imageMemory_[i], 0);
+        result = vkBindImageMemory(device, images_[i], imageMemory_[i], 0);
+        if (result != VK_SUCCESS) {
+            error = vkError("vkBindImageMemory", result);
+            destroy();
+            return false;
+        }
         imageUsed_[i] = false;
     }
 
@@ -285,22 +291,40 @@ bool OverlayTexture::create(VulkanContext& context, int width, int height, std::
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = context.findMemoryType(
         req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    result = vkAllocateMemory(device, &alloc, nullptr, &stagingMemory_);
+    result = alloc.memoryTypeIndex == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT
+                                                 : vkAllocateMemory(device, &alloc, nullptr, &stagingMemory_);
     if (result != VK_SUCCESS) {
         error = vkError("vkAllocateMemory(staging)", result);
         stagingMemory_ = VK_NULL_HANDLE;
         destroy();
         return false;
     }
-    vkBindBufferMemory(device, staging_, stagingMemory_, 0);
-    vkMapMemory(device, stagingMemory_, 0, bytes, 0, &stagingMapped_);
+    result = vkBindBufferMemory(device, staging_, stagingMemory_, 0);
+    if (result != VK_SUCCESS) {
+        error = vkError("vkBindBufferMemory", result);
+        destroy();
+        return false;
+    }
+    result = vkMapMemory(device, stagingMemory_, 0, bytes, 0, &stagingMapped_);
+    if (result != VK_SUCCESS || stagingMapped_ == nullptr) {
+        error = vkError("vkMapMemory", result);
+        stagingMapped_ = nullptr;
+        destroy();
+        return false;
+    }
 
     VkCommandBufferAllocateInfo cmdInfo {};
     cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cmdInfo.commandPool = context.commandPool();
     cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cmdInfo.commandBufferCount = 1;
-    vkAllocateCommandBuffers(device, &cmdInfo, &commandBuffer_);
+    result = vkAllocateCommandBuffers(device, &cmdInfo, &commandBuffer_);
+    if (result != VK_SUCCESS) {
+        error = vkError("vkAllocateCommandBuffers", result);
+        commandBuffer_ = VK_NULL_HANDLE;
+        destroy();
+        return false;
+    }
 
     VkFenceCreateInfo fenceInfo {};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
