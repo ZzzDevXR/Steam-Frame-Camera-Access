@@ -252,8 +252,8 @@ double text_width(cairo_t* cr, const std::string& s) {
 std::string fit(cairo_t* cr, std::string s, double max_width) {
   if (max_width <= 0 || text_width(cr, s) <= max_width) return s;
   while (!s.empty()) {
-    s.pop_back();
     while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
+    if (!s.empty()) s.pop_back();
     if (text_width(cr, s + "…") <= max_width) return s + "…";
   }
   return "…";

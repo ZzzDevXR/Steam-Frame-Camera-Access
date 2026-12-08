@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(frame_camera_access VERSION 0.1.0 LANGUAGES C CXX)
+project(frame_camera_access VERSION 0.1.2 LANGUAGES C CXX)
 
 option(FCA_CLIENT_ONLY "Build only the client library" OFF)
 

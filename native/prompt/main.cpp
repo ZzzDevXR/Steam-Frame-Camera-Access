@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
         {"pending", "lepton:steamlaunch-3029110:com.example.mixedreality",
          "com.example.mixedreality (Steam app 3029110)", 0},
         {"allow", "lepton:dev:com.framecameraaccess.tagtracking", "com.framecameraaccess.tagtracking (Lepton dev)", 1},
-        {"once", "exe:/home/steamos/tools/recorder", "recorder (/home/steamos/tools/recorder)", 0},
+        {"once", "exe:/usr/bin/example-viewer", "example-viewer (/usr/bin/example-viewer)", 0},
         {"deny", "lepton:steamlaunch-1408230:com.other.game", "com.other.game (Steam app 1408230)", 0}};
     int sample_page = 0;
     draw_panel(panel, sample, "", buttons, 0, sample_page);

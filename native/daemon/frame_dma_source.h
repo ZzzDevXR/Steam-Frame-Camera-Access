@@ -54,6 +54,13 @@ class FrameDmaSource : public FrameSource {
     void* addr = nullptr;
     size_t size = 0;
   };
+  static constexpr size_t kMetaPrefix = 1560;
+  struct Frame {
+    int64_t sof = 0, eof = 0;
+    const Buffer* buffer = nullptr;
+    std::array<uint8_t, kMetaPrefix> metadata;
+  };
+  enum class Outcome { Published, DarkSkipped, Failed };
 
   static Identity find_xrservice();
   std::array<Node, 4> discover(const Identity& producer) const;
@@ -62,16 +69,35 @@ class FrameDmaSource : public FrameSource {
   void map_buffers();
   void revalidate();
   bool try_publish(SharedRing& ring);
+  Outcome publish_set(SharedRing& ring, const std::array<const Frame*, 4>& set);
+  void predict_next_frame(const std::vector<const Frame*>& rights);
+
+  struct InvalidSeen {
+    int camera;
+    int64_t sof, eof;
+    uint32_t ext_version, ext_size;
+  };
+  void note_skipped(int64_t right_sof, std::string reason);
+  void settle_skipped(int64_t published_sof);
+  void log_drop_summary(int64_t now);
+  std::string describe_incomplete(const std::array<const Frame*, 4>& set,
+                                  const std::array<std::vector<Frame>, 4>& frames_by_camera) const;
 
   Options options_;
   Identity producer_;
+  std::map<int64_t, std::string> skipped_;
+  std::vector<InvalidSeen> invalid_seen_;
+  std::map<std::string, uint64_t> lost_by_reason_, invalid_by_kind_;
+  uint64_t lost_total_ = 0, lost_logged_ = 0;
+  int64_t last_summary_ns_ = 0;
+  std::string last_fail_reason_;
   std::array<Node, 4> nodes_{};
   std::vector<Buffer> buffers_;
   std::map<int, Mapping> mappings_;
   int pidfd_ = -1;
   bool open_ = false;
   int64_t last_sof_ = 0, last_check_ns_ = 0;
-  int64_t last_publish_eof_ns_ = 0, last_interval_ns_ = 0;
+  int64_t next_ready_ns_ = 0;
   SourceCounters counters_;
 };
 

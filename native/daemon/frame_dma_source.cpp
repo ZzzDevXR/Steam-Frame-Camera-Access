@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <regex>
@@ -38,7 +39,6 @@ constexpr Role kRoles[4] = {{"slam_right", "og01a1b 4-0036", 1056, 1024},
                             {"upper_left", "og0ve10 5-0060", 640, 480},
                             {"upper_right", "og0ve10 5-003e", 640, 480}};
 
-constexpr size_t kMetaPrefix = 1560;
 constexpr size_t kMetaBytes = 8192;
 constexpr size_t kSofOffset = 256;
 constexpr size_t kIspOffset = 288;
@@ -48,6 +48,8 @@ constexpr int64_t kMaxFrameNs = 100'000'000;
 constexpr int64_t kMaxAgeNs = 500'000'000;
 constexpr int64_t kRevalidateNs = 5'000'000'000;
 constexpr int64_t kNewerFrameNs = 25'000'000;
+constexpr int64_t kOverdueNs = 50'000'000;
+constexpr double kSofCheckToleranceNs = 2000;
 
 uint64_t read_u64(const uint8_t* bytes, size_t offset) {
   uint64_t value;
@@ -440,8 +442,7 @@ void FrameDmaSource::open() {
   }
   open_ = true;
   last_sof_ = 0;
-  last_publish_eof_ns_ = 0;
-  last_interval_ns_ = 0;
+  next_ready_ns_ = 0;
   last_check_ns_ = now_raw_ns();
   log("cameras opened: XRService pid %d, %s %s %s %s, %zu buffers", int(producer_.pid), nodes_[0].video.c_str(),
       nodes_[1].video.c_str(), nodes_[2].video.c_str(), nodes_[3].video.c_str(), buffers_.size());
@@ -475,31 +476,35 @@ bool FrameDmaSource::next(SharedRing& ring, int wait_ms) {
   const int64_t max_sleep_ns = int64_t(std::clamp(wait_ms, 0, 50)) * 1'000'000;
   if (max_sleep_ns <= 0) return false;
   int64_t sleep_target_ns = std::min<int64_t>(10'000'000, max_sleep_ns);
-  if (last_publish_eof_ns_ > 0) {
-    const int64_t now = now_raw_ns();
-    const int64_t since_eof = now - last_publish_eof_ns_;
-    if (since_eof >= 0 && since_eof < 500'000'000) {
-      const int64_t period = last_interval_ns_ > 0 ? last_interval_ns_ : (options_.bright_only ? 30'000'000 : 15'000'000);
-      const int64_t settle_ns = options_.settle_ms > 0 ? int64_t(options_.settle_ms * 1e6) : 0;
-      const int64_t until_next = (last_publish_eof_ns_ + period + settle_ns) - now;
-      sleep_target_ns = until_next > 3'000'000 ? std::min(until_next - 2'000'000, max_sleep_ns)
-                                               : std::min<int64_t>(2'000'000, max_sleep_ns);
-    } else {
+  if (next_ready_ns_ > 0) {
+    const int64_t until_ready = next_ready_ns_ - now_raw_ns();
+    if (until_ready > 0)
+      sleep_target_ns = std::min(until_ready, max_sleep_ns);
+    else if (until_ready > -kOverdueNs)
+      sleep_target_ns = std::min<int64_t>(1'000'000, max_sleep_ns);
+    else
       sleep_target_ns = max_sleep_ns;
-    }
   }
   sleep_ns(sleep_target_ns);
   return false;
 }
 
+void FrameDmaSource::predict_next_frame(const std::vector<const Frame*>& rights) {
+  next_ready_ns_ = 0;
+  if (rights.size() < 3) return;
+  const Frame& newest = *rights[rights.size() - 1];
+  const Frame& previous = *rights[rights.size() - 2];
+  const Frame& before = *rights[rights.size() - 3];
+  const int64_t gap = previous.sof - before.sof;
+  if (gap <= 0 || gap >= kMaxFrameNs || newest.sof <= previous.sof || newest.sof - previous.sof >= kMaxFrameNs) return;
+  const int64_t settle_ns = options_.settle_ms > 0 ? int64_t(options_.settle_ms * 1e6) : 0;
+  next_ready_ns_ = newest.sof + gap + (previous.eof - previous.sof) + settle_ns + kMaxSkewNs;
+}
+
 bool FrameDmaSource::try_publish(SharedRing& ring) {
-  struct Frame {
-    int64_t sof, eof;
-    const Buffer* buffer;
-    std::array<uint8_t, kMetaPrefix> metadata;
-  };
   const int64_t now = now_raw_ns();
   std::array<std::vector<Frame>, 4> frames_by_camera;
+  invalid_seen_.clear();
   for (const Buffer& buffer : buffers_) {
     Frame frame;
     {
@@ -509,45 +514,147 @@ bool FrameDmaSource::try_publish(SharedRing& ring) {
     frame.sof = int64_t(read_u64(frame.metadata.data(), kSofOffset));
     frame.eof = int64_t(read_u64(frame.metadata.data(), kSofOffset + 8));
     frame.buffer = &buffer;
-    if (read_u32(frame.metadata.data(), kExtOffset) != 1 || read_u32(frame.metadata.data(), kExtOffset + 4) != 24 ||
-        !(0 < frame.eof - frame.sof && frame.eof - frame.sof < kMaxFrameNs)) {
+    const uint32_t ext_version = read_u32(frame.metadata.data(), kExtOffset);
+    const uint32_t ext_size = read_u32(frame.metadata.data(), kExtOffset + 4);
+    const bool ext_ok = ext_version == 1 && ext_size == 24;
+    if (!ext_ok || !(0 < frame.eof - frame.sof && frame.eof - frame.sof < kMaxFrameNs)) {
       ++counters_.invalid_metadata;
+      ++invalid_by_kind_[!ext_ok ? "extension header" : frame.eof <= frame.sof ? "EOF not after SOF" : "EOF too late"];
+      if (0 < now - frame.sof && now - frame.sof < kMaxAgeNs)
+        invalid_seen_.push_back({buffer.camera, frame.sof, frame.eof, ext_version, ext_size});
       continue;
     }
     if (!(0 < now - frame.sof && now - frame.sof < kMaxAgeNs)) continue;
     frames_by_camera[buffer.camera].push_back(frame);
   }
+  std::vector<const Frame*> rights;
+  for (const Frame& right : frames_by_camera[0]) rights.push_back(&right);
+  std::sort(rights.begin(), rights.end(),
+            [](const Frame* first, const Frame* second) { return first->sof < second->sof; });
+  predict_next_frame(rights);
   for (const auto& frames : frames_by_camera)
     if (frames.empty()) return false;
 
   const bool settle = options_.settle_ms >= 0;
-  const int64_t settle_ns = int64_t(options_.settle_ms * 1e6);
+  const int64_t settle_ns = settle ? int64_t(options_.settle_ms * 1e6) : 0;
   auto newest_sof = [](const std::vector<Frame>& frames) {
     return std::max_element(frames.begin(), frames.end(),
                             [](const Frame& first, const Frame& second) { return first.sof < second.sof; })
         ->sof;
   };
   const int64_t cutoff = std::min(newest_sof(frames_by_camera[0]), newest_sof(frames_by_camera[1])) - kNewerFrameNs;
-  std::array<const Frame*, 4> best{};
-  for (const Frame& right : frames_by_camera[0]) {
-    if (!(last_sof_ < right.sof) || (!settle && right.sof > cutoff)) continue;
-    std::array<const Frame*, 4> set{&right};
+  bool published = false;
+  for (const Frame* right : rights) {
+    if (right->sof <= last_sof_) continue;
+    if (!settle && right->sof > cutoff) break;
+    std::array<const Frame*, 4> set{right};
     for (int camera = 1; camera < 4; ++camera) {
       const std::vector<Frame>& frames = frames_by_camera[camera];
       set[camera] = &*std::min_element(frames.begin(), frames.end(), [&](const Frame& first, const Frame& second) {
-        return std::llabs(first.sof - right.sof) < std::llabs(second.sof - right.sof);
+        return std::llabs(first.sof - right->sof) < std::llabs(second.sof - right->sof);
       });
     }
-    if (settle && std::any_of(set.begin(), set.end(), [&](const Frame* frame) { return now - frame->eof < settle_ns; }))
-      continue;
+    if (settle) {
+      int64_t ready = 0;
+      for (const Frame* frame : set) ready = std::max(ready, frame->eof + settle_ns);
+      if (now < ready) {
+        next_ready_ns_ = next_ready_ns_ > 0 ? std::min(next_ready_ns_, ready) : ready;
+        break;
+      }
+    }
     const auto [earliest, latest] = std::minmax_element(
         set.begin(), set.end(), [](const Frame* first, const Frame* second) { return first->sof < second->sof; });
-    if ((*latest)->sof - (*earliest)->sof > kMaxSkewNs) continue;
-    if (!best[0] || right.sof > best[0]->sof) best = set;
+    if ((*latest)->sof - (*earliest)->sof > kMaxSkewNs) {
+      note_skipped(right->sof, describe_incomplete(set, frames_by_camera));
+      continue;
+    }
+    switch (publish_set(ring, set)) {
+      case Outcome::Published:
+        published = true;
+        settle_skipped(right->sof);
+        last_sof_ = right->sof;
+        break;
+      case Outcome::DarkSkipped:
+        settle_skipped(right->sof);
+        last_sof_ = right->sof;
+        break;
+      case Outcome::Failed:
+        note_skipped(right->sof, last_fail_reason_);
+        break;
+    }
   }
-  if (!best[0]) return false;
+  log_drop_summary(now);
+  return published;
+}
 
-  const Buffer& right_buffer = *best[0]->buffer;
+void FrameDmaSource::note_skipped(int64_t right_sof, std::string reason) { skipped_[right_sof] = std::move(reason); }
+
+void FrameDmaSource::settle_skipped(int64_t published_sof) {
+  for (auto it = skipped_.begin(); it != skipped_.end() && it->first <= published_sof;) {
+    if (it->first < published_sof) {
+      ++lost_total_;
+      const std::string kind = it->second.substr(0, it->second.find(':'));
+      ++lost_by_reason_[kind];
+      if (lost_logged_ < 40 || lost_total_ % 50 == 0) {
+        ++lost_logged_;
+        log("lost set (slam_right SOF %lld, %.1f ms before the next one handled): %s", (long long)it->first,
+            double(published_sof - it->first) / 1e6, it->second.c_str());
+      }
+    }
+    it = skipped_.erase(it);
+  }
+}
+
+void FrameDmaSource::log_drop_summary(int64_t now) {
+  for (auto it = skipped_.begin(); it != skipped_.end() && now - it->first > kMaxAgeNs;) {
+    ++lost_total_;
+    ++lost_by_reason_["expired"];
+    it = skipped_.erase(it);
+  }
+  if (last_summary_ns_ == 0) last_summary_ns_ = now;
+  if (now - last_summary_ns_ < 10'000'000'000LL) return;
+  last_summary_ns_ = now;
+  if (lost_by_reason_.empty() && invalid_by_kind_.empty()) return;
+  uint64_t lost_now = 0;
+  std::string reasons, invalid;
+  for (const auto& [reason, count] : lost_by_reason_) {
+    lost_now += count;
+    reasons += (reasons.empty() ? "" : ", ") + reason + " " + std::to_string(count);
+  }
+  for (const auto& [kind, count] : invalid_by_kind_)
+    invalid += (invalid.empty() ? "" : ", ") + kind + " " + std::to_string(count);
+  const std::string lost = lost_now == 0 ? "no sets lost" : std::to_string(lost_now) + " sets lost (" + reasons + ")";
+  log("last 10 s: %s; rejected buffer reads: %s; %llu sets lost since start", lost.c_str(),
+      invalid.empty() ? "none" : invalid.c_str(), (unsigned long long)lost_total_);
+  lost_by_reason_.clear();
+  invalid_by_kind_.clear();
+}
+
+std::string FrameDmaSource::describe_incomplete(const std::array<const Frame*, 4>& set,
+                                                const std::array<std::vector<Frame>, 4>& frames_by_camera) const {
+  const int64_t right_sof = set[0]->sof;
+  std::string out = "incomplete:";
+  for (int camera = 1; camera < 4; ++camera) {
+    const int64_t delta = set[camera]->sof - right_sof;
+    if (std::llabs(delta) <= kMaxSkewNs) continue;
+    char line[200];
+    std::snprintf(line, sizeof line, " %s nearest valid frame %+.2f ms (%zu valid)", kRoles[camera].name,
+                  double(delta) / 1e6, frames_by_camera[camera].size());
+    out += line;
+    for (const InvalidSeen& seen : invalid_seen_) {
+      if (seen.camera != camera || std::llabs(seen.sof - right_sof) > 2'000'000) continue;
+      std::snprintf(line, sizeof line, ", its frame was rejected (SOF %+.2f ms, EOF-SOF %.2f ms, ext %u/%u)",
+                    double(seen.sof - right_sof) / 1e6, double(seen.eof - seen.sof) / 1e6, seen.ext_version,
+                    seen.ext_size);
+      out += line;
+    }
+    out += ';';
+  }
+  return out;
+}
+
+FrameDmaSource::Outcome FrameDmaSource::publish_set(SharedRing& ring, const std::array<const Frame*, 4>& set) {
+  const Buffer& right_buffer = *set[0]->buffer;
   const uint32_t right_width = kRoles[0].width, right_height = kRoles[0].height;
   uint64_t sum = 0, samples = 0;
   {
@@ -557,24 +664,24 @@ bool FrameDmaSource::try_publish(SharedRing& ring) {
   }
   {
     DmaBufReadSync sync(right_buffer.local_fd[1]);
-    if (std::memcmp(right_buffer.map[1], best[0]->metadata.data(), kMetaPrefix) != 0) {
+    if (std::memcmp(right_buffer.map[1], set[0]->metadata.data(), kMetaPrefix) != 0) {
       ++counters_.copy_races;
-      return false;
+      last_fail_reason_ = "race: slam_right's buffer was reused while it was sampled";
+      return Outcome::Failed;
     }
   }
   const float mean = float(double(sum) / double(samples));
   const bool dark = mean < options_.min_mean;
   if (dark && options_.bright_only) {
     ++counters_.dark_skipped;
-    last_sof_ = best[0]->sof;
-    return false;
+    return Outcome::DarkSkipped;
   }
 
   ring.begin();
   fca_shm_slot& slot = ring.slot();
   uint8_t metadata_before[kMetaBytes];
   for (int camera = 0; camera < 4; ++camera) {
-    const Frame& frame = *best[camera];
+    const Frame& frame = *set[camera];
     const Buffer& buffer = *frame.buffer;
     const uint32_t width = kRoles[camera].width, height = kRoles[camera].height, stride = nodes_[camera].stride;
     {
@@ -599,42 +706,43 @@ bool FrameDmaSource::try_publish(SharedRing& ring) {
     }
     if (raced) {
       ++counters_.copy_races;
+      last_fail_reason_ = std::string("race: ") + kRoles[camera].name + "'s buffer changed during the copy";
       ring.abort();
-      return false;
+      return Outcome::Failed;
     }
     const uint64_t counter_word = read_u64(metadata_before, 0);
     const double sof_error_ns = double(static_cast<long double>(counter_word >> 8) * 1000.0L) / 19.2 +
                                 double(read_i64(metadata_before, kIspOffset)) - double(frame.sof);
-    if (std::fabs(sof_error_ns) > 2) {
+    if (std::fabs(sof_error_ns) > kSofCheckToleranceNs) {
       ++counters_.invalid_metadata;
+      char reason[240];
+      std::snprintf(reason, sizeof reason,
+                    "sof check: %s header counter gives a SOF %+.3f ms off (word low byte %u, EOF-SOF %.2f ms, "
+                    "ISP offset %lld)",
+                    kRoles[camera].name, sof_error_ns / 1e6, unsigned(counter_word & 0xff),
+                    double(frame.eof - frame.sof) / 1e6, (long long)read_i64(metadata_before, kIspOffset));
+      last_fail_reason_ = reason;
       ring.abort();
-      return false;
+      return Outcome::Failed;
     }
     slot.sof_ns[camera] = frame.sof;
     slot.eof_ns[camera] = frame.eof;
   }
-  for (const Frame* frame : best) {
+  for (const Frame* frame : set) {
     DmaBufReadSync sync(frame->buffer->local_fd[1]);
     if (std::memcmp(frame->buffer->map[1], frame->metadata.data(), kMetaPrefix) != 0) {
       ++counters_.copy_races;
+      last_fail_reason_ = std::string("race: ") + kRoles[frame->buffer->camera].name +
+                          "'s buffer was reused before the set was published";
       ring.abort();
-      return false;
+      return Outcome::Failed;
     }
   }
   slot.copy_end_ns = now_raw_ns();
   slot.mean_gray = mean;
   slot.flags = dark ? FCA_FRAME_FLAG_DARK : 0;
   ring.publish();
-  int64_t latest_eof = best[0]->eof;
-  for (int camera = 1; camera < 4; ++camera) latest_eof = std::max(latest_eof, best[camera]->eof);
-  if (last_publish_eof_ns_ > 0) {
-    const int64_t dt = latest_eof - last_publish_eof_ns_;
-    if (dt >= 10'000'000 && dt <= 45'000'000)
-      last_interval_ns_ = last_interval_ns_ > 0 ? (last_interval_ns_ * 3 + dt) / 4 : dt;
-  }
-  last_publish_eof_ns_ = latest_eof;
-  last_sof_ = best[0]->sof;
-  return true;
+  return Outcome::Published;
 }
 
 }  // namespace fca

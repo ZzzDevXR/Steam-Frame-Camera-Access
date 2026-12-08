@@ -15,7 +15,7 @@ extern "C" {
 
 #define FCA_VERSION_MAJOR 0
 #define FCA_VERSION_MINOR 1
-#define FCA_VERSION_PATCH 0
+#define FCA_VERSION_PATCH 2
 
 typedef enum fca_result {
   FCA_OK = 0,
